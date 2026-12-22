@@ -27,11 +27,14 @@ the matched package then lands Metiram on EF's own flow by name and CAS.
 from __future__ import annotations
 
 import io
+import math
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from sentier_importers.core.source import Source
 from sentier_importers.core.types import RawData, Record, Records, Rows
 from sentier_importers.sources.bafu.ecospold import flow_id
+from sentier_importers.sources.bafu.ef_units import known_unit, unit_conversion
 
 #: Only ``ef`` targets exist in the de-bridged table; asserted rather than
 #: filtered, because anything else means the upstream build is wrong.
@@ -89,6 +92,14 @@ class BafuBiosphereMappingsSource(Source):
 
     def parse(self, raw: RawData) -> Records:
         table = pq.read_table(io.BytesIO(raw.content), columns=_COLUMNS)
+        dtype = table.schema.field("unit_conversion").type
+        if not (
+            pa.types.is_floating(dtype)
+            or pa.types.is_integer(dtype)
+            or pa.types.is_decimal(dtype)
+            or pa.types.is_null(dtype)
+        ):
+            raise ValueError(f"unit_conversion column must be numeric, found {dtype}")
         data = table.to_pydict()
         return [
             {column: data[column][i] for column in _COLUMNS}
@@ -115,35 +126,55 @@ class BafuBiosphereMappingsSource(Source):
 
         category = self._clean(record.get("source_category"))
         subcategory = self._clean(record.get("source_subcategory"))
-        unit = self._clean(record.get("source_unit"))
+        source_unit = self._clean(record.get("source_unit"))
 
         source: Record = {
             "name": name,
             # the id sentier-vocab mints for this flow, so the bridge joins to
             # the published IRI rather than to a bare string
-            "code": flow_id(name, category, subcategory, unit),
+            "code": flow_id(name, category, subcategory, source_unit),
         }
-        if unit:
-            source["unit"] = unit
+        if source_unit:
+            source["unit"] = source_unit
         if context := [c for c in (category, subcategory) if c]:
             source["context"] = context
 
         target: Record = {"name": self._clean(record.get("target_name")), "code": code}
-        if unit := self._clean(record.get("target_unit")):
-            target["unit"] = unit
+        target_unit = self._clean(record.get("target_unit"))
+        if target_unit:
+            target["unit"] = target_unit
         if categories := [self._clean(c) for c in (record.get("target_categories") or [])]:
             target["context"] = [c for c in categories if c]
         if not target["name"]:
             del target["name"]
 
         entry: Record = {"source": source, "target": target}
-        conversion = record.get("unit_conversion")
-        if conversion is not None and float(conversion) != 1.0:
-            entry["conversion_factor"] = float(conversion)
+        factor = self._factor(name, source_unit, target_unit, record.get("unit_conversion"))
+        if factor != 1.0:
+            entry["conversion_factor"] = factor
 
         if note := _TIER_COMMENT.get(self._clean(record.get("tier"))):
             entry["comment"] = note
         return entry
+
+    @staticmethod
+    def _factor(name: str, source_unit: str, target_unit: str, conversion: float | None) -> float:
+        context = (
+            f"{name}: unit_conversion {source_unit or '(missing)'} -> "
+            f"{target_unit or '(missing)'}, found {conversion!r}"
+        )
+        factor = 1.0 if conversion is None else float(conversion)
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError(f"{context}; expected a positive finite number")
+        if known_unit(source_unit) and known_unit(target_unit):
+            expected = unit_conversion(source_unit, target_unit)
+            if expected is None:
+                raise ValueError(f"{context}; units have incompatible dimensions")
+            # Identity is exact. Other factors can be rounded (for example MJ to kWh).
+            tolerance = 0.0 if expected == 1.0 else 1e-12
+            if not math.isclose(factor, expected, rel_tol=tolerance):
+                raise ValueError(f"{context}; expected {expected:g}")
+        return factor
 
     @staticmethod
     def _clean(value) -> str:

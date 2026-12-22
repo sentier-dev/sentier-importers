@@ -5,6 +5,7 @@ from pathlib import Path
 import jsonschema
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from sentier_importers.core.pipeline import _assemble
 from sentier_importers.core.source import SourceConfig
 from sentier_importers.core.types import RawData
@@ -39,7 +40,7 @@ def _row(**overrides):
     return row
 
 
-def _raw(rows) -> RawData:
+def _raw(rows, factor_type=pa.float64()) -> RawData:
     table = pa.Table.from_pylist(
         rows,
         schema=pa.schema(
@@ -52,7 +53,7 @@ def _raw(rows) -> RawData:
                 ("target_name", pa.string()),
                 ("target_unit", pa.string()),
                 ("target_categories", pa.list_(pa.string())),
-                ("unit_conversion", pa.float64()),
+                ("unit_conversion", factor_type),
                 ("tier", pa.string()),
                 ("candidate_count", pa.int64()),
                 ("cf_equivalent", pa.bool_()),
@@ -65,7 +66,7 @@ def _raw(rows) -> RawData:
     return RawData(content=buffer.getvalue(), source_url="file://test")
 
 
-def _transform(rows):
+def _transform(rows, factor_type=pa.float64()):
     source = BafuBiosphereMappingsSource(
         config=SourceConfig(
             name="biosphere",
@@ -80,7 +81,7 @@ def _transform(rows):
             package_verb="replace",
         )
     )
-    return source.transform(source.parse(_raw(rows)))
+    return source.transform(source.parse(_raw(rows, factor_type)))
 
 
 def test_entry_carries_the_ef_code_as_the_payload():
@@ -103,10 +104,130 @@ def test_source_context_is_category_then_subcategory():
     assert entry["source"]["context"] == ["emissions to air", "unspecified"]
 
 
-def test_conversion_factor_only_when_units_differ():
-    assert "conversion_factor" not in _transform([_row()])[0]
-    entry = _transform([_row(unit_conversion=1000.0)])[0]
-    assert entry["conversion_factor"] == 1000.0
+@pytest.mark.parametrize("factor", [0, -1, float("nan"), float("inf"), float("-inf")])
+def test_invalid_conversion_is_refused_before_package_serialisation(factor):
+    with pytest.raises(ValueError, match="kg -> kilogram, found .*expected a positive finite"):
+        _transform([_row(unit_conversion=factor)])
+
+
+@pytest.mark.parametrize("value,dtype", [(True, pa.bool_()), ("1", pa.string())])
+def test_parquet_requires_a_numeric_conversion_column(value, dtype):
+    with pytest.raises(ValueError, match=f"unit_conversion column must be numeric, found {dtype}"):
+        _transform([_row(unit_conversion=value)], factor_type=dtype)
+
+
+@pytest.mark.parametrize(
+    "source_unit,target_unit,expected",
+    [
+        ("Bq", "kBq", 0.001),
+        ("meter", "km", 0.001),
+        ("kBq", "Bq", 1000),
+        ("kWh", "MJ", 3.6),
+        ("MJ", "kilowatt hour", 1 / 3.6),
+        ("m2", "hectare", 0.0001),
+    ],
+)
+@pytest.mark.parametrize("factor", [None, 1.0])
+def test_missing_or_wrong_magnitude_conversion_is_refused(
+    source_unit, target_unit, expected, factor
+):
+    with pytest.raises(ValueError) as error:
+        _transform(
+            [_row(source_unit=source_unit, target_unit=target_unit, unit_conversion=factor)]
+        )
+    assert str(error.value) == (
+        f"Carbon dioxide, fossil: unit_conversion {source_unit} -> {target_unit}, "
+        f"found {factor!r}; expected {expected:g}"
+    )
+
+
+@pytest.mark.parametrize(
+    "source_unit,target_unit,factor",
+    [
+        ("kg", "kilogram", 1000),
+        ("Becquerel", "Bq", 1000),
+        ("m2a", "square meter-year", 1.0000000000001),
+    ],
+)
+def test_same_scale_alias_refuses_a_nonidentity_factor(source_unit, target_unit, factor):
+    with pytest.raises(
+        ValueError, match=f"{source_unit} -> {target_unit}, found {factor}.*expected 1"
+    ):
+        _transform(
+            [_row(source_unit=source_unit, target_unit=target_unit, unit_conversion=factor)]
+        )
+
+
+@pytest.mark.parametrize(
+    "source_unit,target_unit,factor",
+    [
+        ("kg", "kBq", 5),
+        ("m3", "kilogram", 0.001),
+        ("kg", "kBq", None),
+        ("m3", "Sm3", 1.0),
+    ],
+)
+def test_incompatible_declared_units_are_refused(source_unit, target_unit, factor):
+    with pytest.raises(ValueError) as error:
+        _transform(
+            [_row(source_unit=source_unit, target_unit=target_unit, unit_conversion=factor)]
+        )
+    assert f"{source_unit} -> {target_unit}, found " in str(error.value)
+    assert "incompatible dimensions" in str(error.value)
+
+
+def test_explicit_factor_survives_when_units_cannot_be_checked():
+    row = _row(source_unit="unlisted unit", unit_conversion=2)
+    assert _transform([row], factor_type=pa.int32())[0]["conversion_factor"] == 2
+
+
+@pytest.mark.parametrize(
+    "source_unit,target_unit", [("kg", "kilogram"), ("Bq", "Becquerel"), ("kWh", "kilowatt hour")]
+)
+@pytest.mark.parametrize("factor_type", [pa.float64(), pa.null()])
+def test_genuine_unit_alias_needs_no_multiplier(source_unit, target_unit, factor_type):
+    entry = _transform(
+        [_row(source_unit=source_unit, target_unit=target_unit, unit_conversion=None)],
+        factor_type=factor_type,
+    )[0]
+    assert "conversion_factor" not in entry
+
+
+@pytest.mark.parametrize(
+    "source_unit,target_unit,factor",
+    [
+        ("Bq", "kBq", 0.001),
+        ("kilo Becquerel", "Bq", 1000),
+        ("km", "m", 1000),
+        ("kWh", "megajoule", 3.6),
+        ("square meter", "ha", 0.0001),
+    ],
+)
+def test_scaled_source_identity_and_factor_survive_package_assembly(
+    source_unit, target_unit, factor
+):
+    rows = _transform(
+        [_row(source_unit=source_unit, target_unit=target_unit, unit_conversion=factor)]
+    )
+    config = SourceConfig(
+        name="test",
+        module="test",
+        target="sentier_mappings",
+        category="test",
+        fetch_url="file://test",
+        fetch_format="parquet",
+        output_format="json",
+        package_name="test",
+        package_version="0.1.0",
+        package_verb="replace",
+    )
+    entry = _assemble(rows, config)["replace"][0]
+    assert entry["source"]["unit"] == source_unit
+    assert entry["source"]["code"] == flow_id(
+        "Carbon dioxide, fossil", "emissions to air", "unspecified", source_unit
+    )
+    assert entry["target"]["unit"] == target_unit
+    assert entry["conversion_factor"] == factor
 
 
 def test_exact_matches_carry_no_comment():

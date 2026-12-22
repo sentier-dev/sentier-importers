@@ -55,49 +55,37 @@ if TYPE_CHECKING:  # ``matching.pipeline`` imports ``unit_agrees`` from this mod
 #: ocean-discharge guard, so the two modules never risk stating the id differently.
 WATER_USE_METHOD = "ef-3.1:water-use"
 
-#: Physical dimension per unit spelling (BAFU and EF spellings both included), used by
-#: ``unit_conversion`` to tell a safe same-dimension unit respelling from an unsafe
-#: cross-dimension pair. ``Nm3`` (normal cubic meter, some BAFU gas flows) is volume
-#: like ``m3``: still the wrong dimension for an energy or mass EF reference unit.
-_DIMENSION: dict[str, str] = {
-    "kg": "mass",
-    "kilogram": "mass",
-    "Bq": "activity",
-    "kBq": "activity",
-    "m3": "volume",
-    "Nm3": "volume",
-    "cubic meter": "volume",
-    "m2": "area",
-    "m2a": "area-time",
-    "m2*a": "area-time",
-    "MJ": "energy",
-    "megajoule": "energy",
-    "kWh": "energy",
-    #: BAFU's own cubic-meter-year unit (a reservoir/storage volume held over time);
-    #: EF states no convention for this dimension at all, so ``nomenclature_target_unit``
-    #: keeps BAFU's own spelling rather than inventing an EF one (decision 2026-09-14).
-    "m3y": "volume-time",
-    #: Units only an EF flow states (``EfFlow.stated_unit``), never a BAFU source:
-    #: EF's volume-time spelling; the mass-time unit of the six delayed-emission
-    #: correction flows; and the ISO standard cubic metre of one flow, a dimension of
-    #: its own here because no fixed factor leads to it from a cubic metre, normal
-    #: or not.
-    "m3*a": "volume-time",
-    "kg*a": "mass-time",
-    "Sm3": "standard-volume",
+# Unit spellings, physical dimension and size in a common unit of that dimension.
+# Keep normal cubic metres in the bridge's existing volume convention. The ISO
+# standard cubic metre has no fixed conversion to that volume.
+_UNITS = {
+    spelling: (dimension, size)
+    for dimension, size, spellings in (
+        ("mass", 1, ("kg", "kilogram")),
+        ("activity", 1, ("Bq", "Becquerel")),
+        ("activity", 1000, ("kBq", "kilo Becquerel")),
+        ("length", 1, ("m", "meter")),
+        ("length", 1000, ("km", "kilometer")),
+        ("volume", 1, ("m3", "Nm3", "cubic meter", "normal cubic meter")),
+        ("area", 1, ("m2", "square meter")),
+        ("area", 10000, ("ha", "hectare")),
+        ("area-time", 1, ("m2a", "m2*a", "square meter-year")),
+        ("energy", 1, ("MJ", "megajoule")),
+        ("energy", 3.6, ("kWh", "kilowatt hour")),
+        ("volume-time", 1, ("m3y", "m3*a", "cubic meter-year")),
+        ("mass-time", 1, ("kg*a",)),
+        ("standard-volume", 1, ("Sm3",)),
+        ("passenger-distance", 1, ("personkm", "person kilometer")),
+        ("freight-distance", 1, ("tkm", "ton kilometer")),
+    )
+    for spelling in spellings
 }
 
-#: The few same-dimension unit pairs whose physical scale actually differs: an SI
-#: activity prefix (BAFU sometimes reports becquerel where EF's reference unit is
-#: kilobecquerel) and the historical kWh/MJ energy pair. Every other same-dimension
-#: pair (kg/kilogram, m3/cubic meter, kBq/kBq, m2, m2*a, MJ/megajoule) is the same
-#: physical scale and needs no factor (1.0) -- see ``unit_conversion``. The reverse
-#: direction, kBq -> Bq, never occurs: EF's reference unit for ionising radiation is
-#: always kBq (``EfFlowIndex.reference_unit``), never Bq. Also consulted by
-#: ``nomenclature_target_unit`` (round 5, decision 2026-09-14) for the very same two
-#: scaled pairs -- one table, so a characterised and an uncharacterised match of the
-#: same source unit are never rescaled by two different factors.
-_SCALED: dict[tuple[str, str], float] = {("Bq", "kBq"): 0.001, ("kWh", "megajoule"): 3.6}
+
+def known_unit(unit: str) -> bool:
+    """Whether this spelling has a declared dimension and scale."""
+    return unit in _UNITS
+
 
 #: The fixed mass -> volume factor for water (density, 1 kg == 0.001 m3), shared by
 #: ``conversion_for``'s characterised water-use special case and by
@@ -251,36 +239,23 @@ def nomenclature_target_unit(flow: BafuFlow, ef_flow: EfFlow) -> tuple[str, floa
     ``kWh``/``MJ``) end up with two different ``target["unit"]`` values and no
     ``conversion_factor`` to reconcile them.
 
-    Per physical dimension (``_DIMENSION``, canonicalised via
-    ``_NOMENCLATURE_TARGET_UNIT``): mass -> kilogram (``kg`` needs no factor), EXCEPT
-    a water flow (``_is_water_flow`` on ``ef_flow``, never on ``flow`` -- the source
-    name is not what is being checked) -> cubic meter, reusing the exact water-density
-    factor ``conversion_for`` applies to a characterised water-use match
-    (``_WATER_DENSITY_FACTOR``); activity -> kBq (``Bq`` rescales by
-    ``_SCALED[("Bq", "kBq")]``, ``kBq`` needs no factor); energy -> megajoule (``kWh``
-    rescales by ``_SCALED[("kWh", "megajoule")]``, ``MJ`` needs no factor); volume ->
-    cubic meter (``m3``/``Nm3`` need no factor, same physical scale); area -> ``m2``;
-    area-time -> ``m2*a`` (``m2a`` needs no factor, same physical scale); volume-time
-    has no EF convention at all -- BAFU's own ``m3y`` spelling is kept as-is (the one
-    real BAFU flow in this dimension, "Volume occupied, reservoir").
-
-    A source unit outside every dimension table entirely is returned unchanged, with
-    no factor -- a spelling courtesy, not a claim of physical accuracy, same as the
-    ``nomenclature_unit`` respelling this replaces.
+    Use the EF convention for the dimension when one exists. Mass-based water
+    flows use the water density convention. Otherwise convert within the dimension,
+    preserving the source spelling when there is no target convention.
 
     Only ever asked for a flow that states no unit (an index built without unit
     relations): one that states its unit gets ``stated_target_unit`` instead, after
     the unit gate.
     """
-    dimension = _DIMENSION.get(flow.unit)
-    if dimension is None:
+    spec = _UNITS.get(flow.unit)
+    if spec is None:
         return flow.unit, None
+    dimension, _ = spec
     if dimension == "mass" and _is_water_flow(ef_flow):
         return "cubic meter", _WATER_DENSITY_FACTOR
-    target_unit = _NOMENCLATURE_TARGET_UNIT[dimension]
-    if flow.unit == target_unit:
-        return target_unit, None
-    return target_unit, _SCALED.get((flow.unit, target_unit))
+    target_unit = _NOMENCLATURE_TARGET_UNIT.get(dimension, flow.unit)
+    factor = unit_conversion(flow.unit, target_unit)
+    return target_unit, None if factor == 1.0 else factor
 
 
 def _water_target(ef_flow: EfFlow, index: EfFlowIndex) -> bool:
@@ -348,31 +323,17 @@ def stated_target_unit(flow: BafuFlow, ef_flow: EfFlow) -> tuple[str, float | No
 def unit_conversion(bafu_unit: str, ef_unit: str | None) -> float | None:
     """Fixed multiplier from ``bafu_unit`` onto EF's ``ef_unit``, or ``None`` when unsafe.
 
-    The same unit spelling is trivially 1.0. Otherwise a conversion is only ever safe
-    within one physical dimension (see ``_DIMENSION``): most BAFU/EF spelling pairs
-    within a dimension are the same physical scale and need no factor at all (1.0,
-    e.g. ``kg``/``kilogram``, ``m3``/``cubic meter``, ``m2*a``/``m2a``); the handful
-    that are not (an SI activity prefix, the historical kWh/MJ energy pair) have one
-    fixed factor in ``_SCALED``. A cross-dimension pair (e.g. a volume-denominated
-    BAFU flow onto an EF flow whose reference unit is energy or mass), or either unit
-    outside ``_DIMENSION`` entirely, returns ``None`` -- there is no general fixed
-    conversion between different physical quantities, so the caller must withhold the
-    flow rather than assert a fabricated factor.
-
-    The one true mass -> volume conversion this system asserts (a BAFU kilogram water
-    flow onto an EF water-use cubic-meter flow, using water's density) is deliberately
-    NOT handled here: it depends on the EF flow's characterisation method, which this
-    function -- unit strings only -- cannot see. It is applied as a special case at
-    the call site instead (see ``conversion_for``).
+    Identical spellings need no conversion. For known units of the same dimension
+    the multiplier is the source unit size divided by the target unit size. Density
+    and other flow-specific conversions are handled separately by ``conversion_onto``.
     """
     if bafu_unit == ef_unit:
         return 1.0
-    if (bafu_unit, ef_unit) in _SCALED:
-        return _SCALED[(bafu_unit, ef_unit)]
-    dimension = _DIMENSION.get(bafu_unit)
-    if dimension is None or dimension != _DIMENSION.get(ef_unit):
+    source = _UNITS.get(bafu_unit)
+    target = _UNITS.get(ef_unit)
+    if source is None or target is None or source[0] != target[0]:
         return None
-    return 1.0
+    return source[1] / target[1]
 
 
 def conversion_for(
